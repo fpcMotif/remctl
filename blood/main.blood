@@ -1,0 +1,136 @@
+namespace remctl
+
+const PROTOCOL: u64 = 2
+const TIMEOUT_SECONDS: u64 = 905
+const SECOND: u64 = 1_000_000_000
+
+pub struct Answer {
+    code: u8
+    out: Vec<u8>
+    err: Vec<u8>
+}
+
+priv fn decoded(reply: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    std.enc.base64_decode_vec(reply.field(key)?.as_str()?, .Standard)?
+}
+
+@derive(Copy)
+pub struct Output {
+    plain: bool
+    merged: bool
+}
+
+pub fn request(argv: Vec<str>, output: Output, deadline: i64) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(512)
+    body.push_str("{\"protocolVersion\":")
+    body.push_u64(PROTOCOL)
+    body.push_str(",\"operation\":\"run\",\"argv\":[")
+    if output.plain { body.push_str("\"--no-color\",") }
+    for i in 0..argv.len() {
+        if i > 0 { body.push_byte(',') }
+        std.json.push_str(mut body, argv[i])
+    }
+    body.push_str("],\"capabilities\":[],\"stdinBase64\":\"\",\"mergeOutput\":")
+    body.push_str(if output.merged { "true" } else { "false" })
+    body.push_str(",\"deadlineEpoch\":")
+    body.push_i64(deadline)
+    body.push_byte('}')
+    body
+}
+
+pub fn answer(body: [u8]) -> Option<Answer> fails { std.json.Bad, std.Malformed } {
+    let reply = std.json.Cursor.new(body)
+    if reply.u64_or("protocolVersion", 0)? != PROTOCOL { return .None }
+    if reply.str_or("status", "error")? != "completed" || !reply.bool_or("dispatched", false)? { return .None }
+    if reply.bool_or("indeterminate", true)? { return .None }
+    let code = reply.field("exitCode")?.as_u64()?
+    if code > 255 { return .None }
+    let err: Vec<u8> = if reply.bool_or("stderrRelayed", false)? { [] } else { decoded(reply, "stderrBase64")? }
+    .Some(Answer { code: code.to_u8(), out: decoded(reply, "stdoutBase64")?, err })
+}
+
+priv fn setting(name: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").trim()
+}
+
+priv fn original_path() -> str needs { std.sys.Env } {
+    let named = setting("REMCTL_ORIGINAL")
+    if !named.is_empty() { return named }
+    std.path.join(setting("HOME"), "bin/remctl")
+}
+
+priv fn hand_over(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.ProcSys } {
+    let path = original_path()
+    let me = "${std.os.current_pid()}"
+    if setting("REMCTL_BLOOD_HANDOFF") == me {
+        std.sys.Stdio.eprintln("remctl: $path is this program, not the original. Set REMCTL_ORIGINAL.")
+        return 1
+    }
+    let argv: Vec<str> = [path.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    try {
+        let env = std.sys.EnvMap.set(std.sys.Env.snapshot(), "REMCTL_BLOOD_HANDOFF", me)?
+        std.sys.exec_replace(path, argv, env)?
+    } catch {
+        std.os.Errno { .. } | std.Malformed { .. } => std.sys.Stdio.eprintln("remctl: could not start the original at $path. Set REMCTL_ORIGINAL.")
+    }
+    1
+}
+
+priv fn show(reply: Answer) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.write_out_or_broken_pipe(reply.out)? { return 1 }
+    if reply.err.len() > 0 { std.sys.Stdio.write_err_bytes(reply.err)? }
+    reply.code
+}
+
+priv fn redirected() -> bool needs { std.sys.Env } {
+    let mode = setting("REMCTL_CAPABILITY_HOST")
+    if !mode.is_empty() && mode != "auto" { return true }
+    for name in [
+        "REMCTL_CAPABILITY_HOST_ACTIVE", "REMCTL_CAPABILITY_HOST_APP", "REMCTL_CAPABILITY_HOST_LAUNCH_AGENT"
+        "REMCTL_STORE_DIR", "REMCTL_IMAGES", "REMCTL_IMAGE_MODE", "REMCTL_IMAGE_WIDTH"
+    ] {
+        if !setting(name).is_empty() { return true }
+    }
+    false
+}
+
+priv fn socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let named = setting("REMCTL_CAPABILITY_HOST_SOCKET")
+    if !named.is_empty() { return named }
+    let home = setting("HOME")
+    let marker = std.path.join(home, "Applications/RemCTL Capability Host.app/Contents/Resources/remctl-capability-host-socket-path")
+    let recorded = (try std.sys.Fs.read_text(marker)).ok() ?? ""
+    if recorded.starts_with("/") { return recorded.trim() }
+    std.path.join(home, "Library/Application Support/RemCTL/capability-host.sock")
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs {
+        Descriptor, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock
+        std.sys.ProcSys
+    }
+    fails { std.sys.IoError } {
+    if !is_plain_read(args) || redirected() || prints_to_terminal() { return hand_over(args) }
+    let plain = !setting("NO_COLOR").is_empty() && !args.contains("--no-color")
+    let deadline = std.sys.Clock.wall().ns / SECOND.to_i64() + TIMEOUT_SECONDS.to_i64()
+    let reply = try {
+        let raw = exchange(socket_path(), request(args, Output { plain, merged: shares_output() }, deadline).view_of(), TIMEOUT_SECONDS * SECOND)?
+        answer(raw.view_range(FRAME_HEADER, raw.len()))?
+    } catch {
+        TimedOut { .. } => .None
+        Unreachable { .. } => .None
+        std.json.Bad { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(found) = reply else { return hand_over(args) }
+    show(found)?
+}
+
+pub fn main() -> u8
+    needs {
+        std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.ProcSys
+    }
+    fails { std.sys.IoError } {
+    provide { Descriptor } { run(std.os.args())? }
+}

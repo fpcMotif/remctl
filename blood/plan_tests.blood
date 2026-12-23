@@ -1,0 +1,37 @@
+namespace remctl
+
+test "plain reads go to the host" {
+    for line in ["lists", "today --json", "--format json today", "--no-color show Groceries --completed", "show --list-id 4 -v"] {
+        assert is_plain_read(line.split(" "))
+    }
+    for line in ["search milk -l Home --limit 5", "info 42 --include-deleted", "upcoming 14 --format=table", "deleted --limit=9", "group-info"] {
+        assert is_plain_read(line.split(" "))
+    }
+}
+
+test "everything else goes to the original" {
+    for line in ["", "--version", "help", "--json today", "today --images", "today --via-eventkit", "info", "info x", "info 1 2"] {
+        assert !is_plain_read(line.split(" "))
+    }
+    for line in ["add Milk", "done 4", "delete 4", "edit 4 --title x", "list-create A", "export", "open 4", "workspace {}", "mcp serve"] {
+        assert !is_plain_read(line.split(" "))
+    }
+    for line in ["search", "search a b", "today extra", "lists --verbose", "tags --format json", "show --list-id -4", "today --js", "today --no-color"] {
+        assert !is_plain_read(line.split(" "))
+    }
+}
+
+test "the request matches the host's schema" {
+    let body = request("today --json".split(" "), Output { plain: true, merged: false }, 12)
+    assert (body.to_str() ?? "") == "{\"protocolVersion\":2,\"operation\":\"run\",\"argv\":[\"--no-color\",\"today\",\"--json\"],\"capabilities\":[],\"stdinBase64\":\"\",\"mergeOutput\":false,\"deadlineEpoch\":12}"
+}
+
+test "only a completed answer is shown" {
+    let good = "{\"status\":\"completed\",\"protocolVersion\":2,\"dispatched\":true,\"indeterminate\":false,\"exitCode\":1,\"stdoutBase64\":\"Pz8\\/\",\"stderrBase64\":\"bm8=\",\"stderrRelayed\":false}"
+    let .Some(shown) = answer(good)? else { assert false; return }
+    assert shown.code == 1
+    assert std.text.from_utf8(shown.out)? == "???"
+    assert std.text.from_utf8(shown.err)? == "no"
+    assert answer("{\"status\":\"error\",\"protocolVersion\":2}")?.is_none()
+    assert answer("{\"status\":\"completed\",\"protocolVersion\":3}")?.is_none()
+}

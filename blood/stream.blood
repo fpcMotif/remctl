@@ -1,0 +1,25 @@
+namespace remctl
+
+const STAT_WORDS: u64 = 18
+
+pub extern service Descriptor {
+    fn is_terminal(fd: i32) -> i32 = "isatty"
+    fn describe(fd: i32, @ptr mut into: [u64]) -> i32 = "fstat"
+}
+
+priv fn identity(fd: i32) -> Option<(u64, u64)> needs { Descriptor } {
+    let words: Vec<u64> = []
+    for _ in 0..STAT_WORDS { words.push(0) }
+    if Descriptor.describe(fd, mut words) != 0 { return .None }
+    .Some((words[0] & 0xFFFF_FFFF, words[1]))
+}
+
+pub fn prints_to_terminal() -> bool needs { Descriptor } {
+    Descriptor.is_terminal(1) == 1
+}
+
+pub fn shares_output() -> bool needs { Descriptor } {
+    let .Some(out) = identity(1) else { return false }
+    let .Some(err) = identity(2) else { return false }
+    out.0 == err.0 && out.1 == err.1
+}

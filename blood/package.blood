@@ -1,0 +1,6 @@
+Package {
+    name: "remctl"
+    version: "0.1.0"
+    entry: "remctl.main"
+    ffi: Ffi { symbols: ["execve", "isatty", "fstat"] }
+}

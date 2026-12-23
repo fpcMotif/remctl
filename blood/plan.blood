@@ -1,0 +1,106 @@
+namespace remctl
+
+@derive(Copy)
+enum Rule {
+    Refuse
+    Switch
+    Text
+    Format
+    Number
+}
+
+const READS: str = "lists groups group-info smart-lists templates template-info show search today flagged urgent tags subtasks info sections sharees list-info stats overdue upcoming deleted"
+const LISTINGS: str = "show search today flagged urgent overdue upcoming"
+const MAX_ARGS: u64 = 127
+const MAX_ARG_BYTES: u64 = 49000
+
+pub fn listed(names: str, word: str) -> bool {
+    if word.is_empty() || word.contains(" ") { return false }
+    " $names ".contains(" $word ")
+}
+
+priv fn rule_for(command: str, flag: str) -> Rule {
+    if command.is_empty() {
+        if flag == "--no-color" { return .Switch }
+        if flag == "--format" { return .Format }
+        return .Refuse
+    }
+    if flag == "--json" { return .Switch }
+    if flag == "--format" && (listed(LISTINGS, command) || listed("lists groups", command)) { return .Format }
+    if listed("-v --verbose", flag) && (listed(LISTINGS, command) || command == "subtasks") { return .Switch }
+    if flag == "--completed" && listed("show search", command) { return .Switch }
+    if flag == "--list-id" && listed("show search sharees list-info", command) { return .Number }
+    if listed("--limit --offset", flag) && listed("search deleted", command) { return .Number }
+    if flag == "--group-id" && command == "group-info" { return .Number }
+    if flag == "--template-id" && command == "template-info" { return .Number }
+    if flag == "--smart-list-id" && command == "show" { return .Number }
+    if flag == "--smart-list" && command == "show" { return .Text }
+    if listed("-l --list", flag) && command == "search" { return .Text }
+    if flag == "--no-overdue" && command == "today" { return .Switch }
+    if flag == "--include-deleted" && command == "info" { return .Switch }
+    .Refuse
+}
+
+priv fn digits(text: str) -> bool {
+    if text.is_empty() || text.len() > 15 { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn accepts(rule: Rule, value: str) -> bool {
+    match rule {
+        .Refuse => false
+        .Switch => false
+        .Text => !value.is_empty() && !value.starts_with("-")
+        .Format => listed("plain table json", value)
+        .Number => digits(value)
+    }
+}
+
+priv fn takes(command: str, words: u64) -> bool {
+    if listed("search info subtasks", command) { return words == 1 }
+    if listed("show group-info template-info sharees list-info upcoming", command) { return words <= 1 }
+    words == 0
+}
+
+priv fn fits(argv: Vec<str>) -> bool {
+    let size: u64 = 0
+    for item in argv { size += item.len() }
+    argv.len() <= MAX_ARGS && size <= MAX_ARG_BYTES
+}
+
+pub fn is_plain_read(args: Vec<str>) -> bool {
+    let command = ""
+    let words: u64 = 0
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = args[at].clone()
+        at += 1
+        if !arg.starts_with("-") {
+            if command.is_empty() {
+                if !listed(READS, arg) { return false }
+                command = move arg
+                continue
+            }
+            if arg.is_empty() || (listed("info subtasks upcoming", command) && !digits(arg)) { return false }
+            words += 1
+            continue
+        }
+        let split = if arg.starts_with("--") { try { arg.find("=")? } catch { NotFound => arg.len() } } else { arg.len() }
+        let rule = rule_for(command, arg[0..split])
+        if rule is .Refuse { return false }
+        if rule is .Switch {
+            if split != arg.len() { return false }
+            continue
+        }
+        if split != arg.len() {
+            if !accepts(rule, arg[split + 1..arg.len()]) { return false }
+            continue
+        }
+        if at >= args.len() || !accepts(rule, args[at]) { return false }
+        at += 1
+    }
+    !command.is_empty() && takes(command, words) && fits(args)
+}
